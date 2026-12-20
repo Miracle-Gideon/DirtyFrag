@@ -1,0 +1,108 @@
+name: OSRC Probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Install Playwright
+        run: |
+          set -euo pipefail
+          pip install --quiet playwright
+
+      - name: Probe OSRC modal
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          from playwright.sync_api import sync_playwright
+          import json
+
+          out = {"steps": []}
+          with sync_playwright() as p:
+              # use preinstalled Google Chrome on ubuntu-latest
+              browser = p.chromium.launch(channel="chrome", headless=True)
+              ctx = browser.new_context(
+                  user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                             "AppleWebKit/537.36 (KHTML, like Gecko) "
+                             "Chrome/120.0.0.0 Safari/537.36",
+              )
+              page = ctx.new_page()
+
+              # 1. search page
+              page.goto("https://opensource.samsung.com/uploadSearch?searchValue=SM-A065F",
+                        wait_until="networkidle", timeout=60000)
+              out["steps"].append({"search_page": page.url})
+
+              # 2. click the Source link for the Android 16 row (uploadId 13756)
+              clicked = False
+              try:
+                  page.click("a[href*=\"showSrcDownPop('13756')\"]", timeout=15000)
+                  clicked = True
+              except Exception as e:
+                  out["steps"].append({"click_error": str(e)})
+              out["steps"].append({"clicked_source": clicked})
+
+              # 3. wait for the modal to appear
+              page.wait_for_timeout(3000)
+              try:
+                  page.wait_for_load_state("networkidle", timeout=15000)
+              except Exception:
+                  pass
+              page.wait_for_timeout(2000)
+
+              # 4. save the full HTML — this is the critical artifact
+              html = page.content()
+              with open("modal.html", "w", encoding="utf-8") as f:
+                  f.write(html)
+              out["steps"].append({"modal_html_bytes": len(html)})
+
+              # 5. list every clickable — we want to see the Download buttons
+              clickables = []
+              for el in page.query_selector_all("a, button, input[type='submit'], input[type='button']"):
+                  try:
+                      txt = (el.text_content() or "").strip().replace("\n", " ")[:80]
+                      clickables.append({
+                          "tag": el.evaluate("e => e.tagName"),
+                          "text": txt,
+                          "href": el.get_attribute("href"),
+                          "onclick": el.get_attribute("onclick"),
+                          "name": el.get_attribute("name"),
+                          "id": el.get_attribute("id"),
+                          "class": el.get_attribute("class"),
+                      })
+                  except Exception:
+                      pass
+              out["clickables"] = clickables
+
+              # 6. also search the modal HTML for the target zip string
+              idx = html.find("A065FXXUBCZD2")
+              if idx >= 0:
+                  out["a065f_context"] = html[max(0, idx-400):idx+400]
+              else:
+                  out["a065f_context"] = "NOT FOUND in modal HTML"
+
+              # 7. screenshot for debugging (small)
+              page.screenshot(path="modal.png", full_page=True)
+
+              browser.close()
+
+          with open("probe_report.json", "w") as f:
+              json.dump(out, f, indent=2)
+          print(json.dumps(out, indent=2)[:3000])
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osrc-probe
+          path: |
+            modal.html
+            modal.png
+            probe_report.json
+          retention-days: 7
+          if-no-files-found: warn
