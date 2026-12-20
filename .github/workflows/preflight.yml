@@ -59,6 +59,19 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v3
 
+      - name: Generate throwaway keystore
+        run: |
+          set -euo pipefail
+          "$JAVA_HOME/bin/keytool" -genkeypair -v \
+            -storetype PKCS12 \
+            -keystore app/keystore.jks \
+            -storepass dirtyfrag \
+            -keypass dirtyfrag \
+            -alias dirtyfrag \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=dirtyfrag-preflight, OU=df, O=df, L=x, ST=x, C=XX"
+          ls -l app/keystore.jks
+
       - name: Build
         run: ./gradlew :app:assembleDebug
 
