@@ -1,0 +1,158 @@
+name: OSRC Build v6
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_vermagic:
+        type: string
+        required: true
+        default: '6.6.82-android15-8-abA065FXXUBCZD2-4k'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download source
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 -o source.zip \
+            "https://github.com/Miracle-Gideon/DirtyFrag/releases/download/osrc-a065fxxubczd2/SM-A065F_16_Opensource.zip"
+          unzip -q source.zip Kernel.tar.gz
+          tar -xzf Kernel.tar.gz
+          ls kernel-6.6 | head -15
+
+      - name: Install toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            clang lld llvm make bc libssl-dev libelf-dev bison flex cpio kmod pahole gcc g++
+          clang --version | head -3
+
+      - name: Prepare config
+        run: |
+          set -euo pipefail
+          cd kernel-6.6
+          cp ../kernel/kernel_device_modules-6.6/arch/arm64/configs/a06_defconfig arch/arm64/configs/
+          make ARCH=arm64 LLVM=1 a06_defconfig
+          rm -f .scmversion
+          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="-android15-8-abA065FXXUBCZD2-4k"/' .config
+          sed -i 's/^CONFIG_LOCALVERSION_AUTO=y/# CONFIG_LOCALVERSION_AUTO is not set/' .config
+          sed -i 's/^CONFIG_WERROR=y/# CONFIG_WERROR is not set/' .config
+          sed -i 's/^CONFIG_DEBUG_INFO_BTF=y/# CONFIG_DEBUG_INFO_BTF is not set/' .config
+          sed -i 's/^CONFIG_DEBUG_INFO_BTF_MODULES=y/# CONFIG_DEBUG_INFO_BTF_MODULES is not set/' .config
+          sed -i 's/^CONFIG_DEBUG_INFO=y/# CONFIG_DEBUG_INFO is not set/' .config
+          make ARCH=arm64 LLVM=1 olddefconfig
+          echo "=== .config FDO/PROFILE lines ==="
+          grep -iE 'fdo|profile' .config | head -30 || true
+          echo "=== .config LTO/CFI/RANDSTRUCT ==="
+          grep -E 'CONFIG_(LTO_CLANG|CFI_CLANG|RANDSTRUCT)' .config | head -10 || true
+
+      - name: Diagnose + patch AFDO out of makefiles
+        run: |
+          set -euo pipefail
+          cd kernel-6.6
+          echo "=== grep fprofile-use ==="
+          grep -rn 'fprofile-use' . ../kernel/ 2>/dev/null | head -30 || echo "(no matches)"
+          echo "=== grep kernel.afdo ==="
+          grep -rn 'kernel\.afdo' . ../kernel/ 2>/dev/null | head -30 || echo "(no matches)"
+          echo "=== grep DEVICE_MODULES_DIR ==="
+          grep -rn 'DEVICE_MODULES_DIR' . ../kernel/ 2>/dev/null | head -20 || true
+          echo "=== profile dir? ==="
+          ls -la ../kernel/kernel_device_modules-6.6/profile/ 2>/dev/null || echo "(no profile dir)"
+          echo "=== PATCH: remove fprofile-use= ==="
+          mapfile -t HITS < <(grep -rl 'fprofile-use' . ../kernel/ 2>/dev/null)
+          for f in "${HITS[@]}"; do
+            echo "Patching: $f"
+            sed -i 's|-fprofile-use=[^ ]*||g' "$f"
+          done
+          echo "=== verify removed ==="
+          if grep -rn 'fprofile-use' . ../kernel/ 2>/dev/null | head -10; then
+            echo "::warning::fprofile-use still present"
+          else
+            echo "all fprofile-use removed"
+          fi
+
+      - name: Sanity — modules_prepare
+        run: |
+          set -euo pipefail
+          cd kernel-6.6
+          set +e
+          make ARCH=arm64 LLVM=1 -j$(nproc) modules_prepare 2>&1 | tee /tmp/prep.log
+          PREP_EXIT=${PIPESTATUS[0]}
+          set -e
+          if [ "$PREP_EXIT" -ne 0 ]; then
+            echo "=== modules_prepare FAILED (exit $PREP_EXIT) ==="
+            tail -150 /tmp/prep.log
+            echo "=== errors grepped ==="
+            grep -inE 'error:|fatal error|Error [0-9]+|undefined reference|No rule to make' /tmp/prep.log | head -80
+            exit 1
+          fi
+          echo "modules_prepare OK"
+
+      - name: Build kernel
+        run: |
+          set -euo pipefail
+          cd kernel-6.6
+          set +e
+          make ARCH=arm64 LLVM=1 -j$(nproc) vmlinux modules 2>&1 | tee /tmp/build.log
+          BUILD_EXIT=${PIPESTATUS[0]}
+          set -e
+          echo "== build exit: $BUILD_EXIT =="
+          if [ "$BUILD_EXIT" -ne 0 ]; then
+            echo "=== LAST 200 LINES ==="
+            tail -200 /tmp/build.log
+            echo "=== ERRORS GREPPED ==="
+            grep -inE 'error:|fatal error|Error [0-9]+|undefined reference|No rule to make|\[ERROR\]|FAILED' /tmp/build.log | head -100
+            exit 1
+          fi
+          ls -la Module.symvers
+          wc -l Module.symvers
+
+      - name: Build dfroot.ko
+        run: |
+          set -euo pipefail
+          cd kernel-6.6
+          make ARCH=arm64 LLVM=1 M="$GITHUB_WORKSPACE/lkm" modules 2>&1 | tee /tmp/ext.log
+          ls -lh "$GITHUB_WORKSPACE/lkm/dfroot.ko"
+          modinfo "$GITHUB_WORKSPACE/lkm/dfroot.ko" || true
+
+      - name: Assert vermagic
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/lkm"
+          got=$(modinfo -F vermagic dfroot.ko | awk '{print $1}')
+          want="${{ inputs.expected_vermagic }}"
+          echo "got:  $got"
+          echo "want: $want"
+          if [ "$got" != "$want" ]; then
+            echo "::error::vermagic mismatch"
+            exit 1
+          fi
+          echo "VERMAGIC OK: $got"
+
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: dfroot-ko
+          path: |
+            lkm/dfroot.ko
+            lkm/dfroot.mod
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-logs
+          path: |
+            /tmp/prep.log
+            /tmp/build.log
+            /tmp/ext.log
+          retention-days: 7
+          if-no-files-found: ignore
