@@ -1,0 +1,115 @@
+name: OSRC Build v9 (APK)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ko_url:
+        type: string
+        required: true
+        default: 'https://github.com/Miracle-Gideon/DirtyFrag/releases/download/dfroot-ko-v8/dfroot-stripped.ko'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Clone DFRoot source
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/diabl0w/DFRoot.git dfroot-src
+          cd dfroot-src
+          echo "HEAD: $(git log -1 --oneline)"
+
+      - name: Download our dfroot-stripped.ko
+        run: |
+          set -euo pipefail
+          curl -fL -o /tmp/dfroot-stripped.ko "${{ inputs.ko_url }}"
+          ls -lh /tmp/dfroot-stripped.ko
+          file /tmp/dfroot-stripped.ko
+          echo "== vermagic in downloaded .ko =="
+          strings /tmp/dfroot-stripped.ko | grep '^vermagic='
+
+      - name: Place .ko at all 8 KMI slots
+        run: |
+          set -euo pipefail
+          cd dfroot-src
+          mkdir -p app/src/main/jni/ko
+          for kmi in android12-5.10 android13-5.10 android13-5.15 android14-5.15 android14-6.1 android15-6.6 android16-6.12 android17-6.18; do
+            cp /tmp/dfroot-stripped.ko "app/src/main/jni/ko/dfroot-${kmi}.ko"
+          done
+          ls -lh app/src/main/jni/ko/
+
+      - name: Generate throwaway keystore + signing.properties
+        run: |
+          set -euo pipefail
+          cd dfroot-src
+          keytool -genkeypair -keystore keystore.jks -storetype JKS \
+            -storepass df-ksu -keypass df-ksu \
+            -alias df-ksu -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=DFRoot"
+          printf 'KEYSTORE_FILE=../keystore.jks\nKEYSTORE_PASSWORD=df-ksu\nKEY_ALIAS=df-ksu\nKEY_PASSWORD=df-ksu\n' > signing.properties
+          echo "== signing.properties =="
+          cat signing.properties
+          echo "== keystore.jks =="
+          ls -lh keystore.jks
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v3
+
+      - name: Build DFRoot APK
+        working-directory: dfroot-src
+        run: |
+          set -euo pipefail
+          set +e
+          ./gradlew :app:assembleRelease 2>&1 | tee /tmp/gradle.log
+          GRADLE_EXIT=${PIPESTATUS[0]}
+          set -e
+          echo "== gradle exit: $GRADLE_EXIT =="
+          if [ "$GRADLE_EXIT" -ne 0 ]; then
+            echo "=== errors grepped ==="
+            grep -inE 'error:|fatal|FAILED|Exception|Could not' /tmp/gradle.log | head -60
+            exit 1
+          fi
+          echo "== APK files =="
+          ls -lh app/build/outputs/apk/release/ || true
+
+      - name: Collect APK
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          apk=$(find dfroot-src/app/build/outputs/apk/release -name 'DFRoot_*.apk' | head -1)
+          if [ -z "$apk" ]; then
+            echo "::error::no APK found in release output"
+            ls -laR dfroot-src/app/build/outputs/apk/ 2>&1 || true
+            exit 1
+          fi
+          cp "$apk" out/DFRoot-patched.apk
+          sha256sum out/DFRoot-patched.apk > out/DFRoot-patched.apk.sha256
+          echo "== final APK =="
+          ls -lh out/
+          echo "== sha256 =="
+          cat out/DFRoot-patched.apk.sha256
+
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: apk
+          path: |
+            out/DFRoot-patched.apk
+            out/DFRoot-patched.apk.sha256
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-logs
+          path: /tmp/gradle.log
+          retention-days: 7
+          if-no-files-found: ignore
